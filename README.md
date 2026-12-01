@@ -171,3 +171,15 @@ PR 构建也会验证并上传扩展工件；发版时，ZIP 会和三个 Rust �
 ### 原生桌面客户端 (`mitm-desktop`)
 
 除内置 Web 面板和浏览器扩展外，另提供独立维护和分发的跨平台原生桌面客户端 [mitm-desktop](https://github.com/arloor/mitm-desktop)（基于 Zed GPUI 构建，内置 `rust_http_proxy` 进程内直连、菜单栏/托盘常驻、系统代理一键接管/还原、CA 一键信任与请求重放，并支持管理远程实例）。
+
+本仓库通过 `mitm-desktop/` Git 子模块引用桌面端，并锁定到经过验证的提交。首次克隆可使用 `git clone --recurse-submodules`；已有工作区在仓库根目录执行：
+
+```sh
+git submodule update --init --recursive
+cd mitm-desktop
+cargo run --locked
+```
+
+桌面端保持独立 Cargo 项目、版本号和发布流程，不参与代理端的 workspace 构建。更新桌面端引用时，在仓库根目录执行 `git submodule update --remote mitm-desktop`（跟踪 `main`），检查后提交父仓库中的子模块游标。
+
+桌面端默认使用其 `Cargo.lock` 锁定的代理 Git 依赖。如需与本仓库的代理源码联调，可复制 `mitm-desktop/.cargo/config.toml.example` 为同目录的 `config.toml`，并将其中的路径改为 `../rust_http_proxy`；原示例路径适用于两个仓库并列放置的情况。
