@@ -1,6 +1,6 @@
 [package]
 name = "rust_http_proxy"
-version = "0.1.5"
+version = "0.1.6"
 rust-version = "1.85.0"
 edition = "2024"
 license.workspace = true

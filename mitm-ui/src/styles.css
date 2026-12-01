@@ -614,3 +614,8 @@ html.stub-popup { width: 800px; height: 600px; }
 .stub-row.dim :is(.stub-row-order, .stub-row-main > code, .stub-row-meta) { opacity: .4; }
 .stub-row.dim .stub-row-main > code { font-weight: 400; }
 .stub-row.dim.off .stub-row-main { opacity: 1; }
+
+.stub-body-edits, .stub-body-edit { display: flex; flex-direction: column; gap: 8px; }
+.stub-body-edit { padding: 10px; border: 1px solid var(--border); border-radius: 6px; }
+.stub-body-edit-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.stub-body-edit textarea { width: 100%; resize: vertical; font-family: monospace; }

@@ -215,7 +215,7 @@ fn non_identity_content_encodings(headers: &http::HeaderMap) -> Vec<String> {
         .collect()
 }
 
-fn is_human_readable_media_type(media_type: &str) -> bool {
+pub(super) fn is_human_readable_media_type(media_type: &str) -> bool {
     media_type.starts_with("text/")
         || matches!(
             media_type,
@@ -238,13 +238,13 @@ fn is_previewable_image_media_type(media_type: &str) -> bool {
     media_type.starts_with("image/") && media_type != "image/svg+xml"
 }
 
-struct DecoderPipeline {
+pub(super) struct DecoderPipeline {
     stages: Vec<DecoderStage>,
     stopped: bool,
 }
 
 impl DecoderPipeline {
-    fn new(content_encodings: &[String]) -> Result<Self, String> {
+    pub(super) fn new(content_encodings: &[String]) -> Result<Self, String> {
         let stages = content_encodings
             .iter()
             .rev()
@@ -257,7 +257,7 @@ impl DecoderPipeline {
         self.stopped = true;
     }
 
-    fn decode_chunk(&mut self, compressed: &[u8], max_output: usize) -> io::Result<(Bytes, bool)> {
+    pub(super) fn decode_chunk(&mut self, compressed: &[u8], max_output: usize) -> io::Result<(Bytes, bool)> {
         if self.stopped || max_output == 0 {
             self.stopped = true;
             return Ok((Bytes::new(), true));
@@ -278,7 +278,7 @@ impl DecoderPipeline {
         Ok((Bytes::from(output), false))
     }
 
-    fn finish(&mut self, max_output: usize) -> io::Result<(Bytes, bool)> {
+    pub(super) fn finish(&mut self, max_output: usize) -> io::Result<(Bytes, bool)> {
         if self.stopped {
             return Ok((Bytes::new(), true));
         }

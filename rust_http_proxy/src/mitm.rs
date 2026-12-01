@@ -275,6 +275,7 @@ impl MitmStubSpecs {
             rule_id,
             request_headers: Vec::new(),
             response_headers: Vec::new(),
+            response_body_edits: Vec::new(),
             upstream: None,
             preapplied_request_headers: 0,
         };

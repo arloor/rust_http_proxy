@@ -81,10 +81,12 @@ pub(super) async fn handle_mitm_request(
         &request_path,
         &request_url,
     );
+    let head = req.method() == http::Method::HEAD;
     let stub_trace = matched_stub.as_ref().map(|stub| stub.trace.clone());
     if let Some(stub) = matched_stub.as_ref() {
         if !matches!(stub.action, Some(MitmStubAction::Dynamic(_))) {
             apply_headers(req.headers_mut(), &stub.trace.request_headers);
+            super::response_edit::prepare_request(&mut req, &stub.trace.response_body_edits);
         }
     }
     // 面板自己的 /mitm 流量如果也落库，会把留存窗口和 URL 分类挤满。
@@ -136,8 +138,9 @@ pub(super) async fn handle_mitm_request(
                     context.manager.clone(),
                     record_id,
                     stub_trace.as_ref(),
-                    req.method() == http::Method::HEAD,
-                );
+                    head,
+                )
+                .await;
             }
             MitmStubAction::Dynamic(dynamic_stub) => {
                 let client_upgrade = is_websocket.then(|| hyper::upgrade::on(&mut req));
@@ -180,18 +183,21 @@ pub(super) async fn handle_mitm_request(
 
     let client_ip = get_client_ip(&req, client_socket_addr);
     let req = map_mitm_request_body(req, context.manager.clone(), record_id.clone());
-    let mut resp = mitm_proxy_client
+    let resp = mitm_proxy_client
         .send_request(req, &access_label, context.route(&client_ip))
         .await
         .map_err(|error| record_mitm_error(&context.manager, record_id.as_deref(), error))?;
-    if let Some(trace) = stub_trace.as_ref() {
-        apply_headers(resp.headers_mut(), &trace.response_headers);
-    }
-    record_response_head(&context.manager, record_id.as_deref(), &resp, None);
-    Ok(map_mitm_response_body(resp, context.manager, record_id))
+    finish_response(
+        resp.map(|body| body.map_err(io::Error::other).boxed()),
+        context.manager,
+        record_id,
+        stub_trace.as_ref(),
+        head,
+    )
+    .await
 }
 
-fn build_mitm_stub_response(
+async fn build_mitm_stub_response(
     stub_response: MitmStubResponse, access_label: AccessLabel, manager: Arc<MitmManager>, record_id: Option<String>,
     trace: Option<&StubTrace>, head: bool,
 ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
@@ -201,9 +207,6 @@ fn build_mitm_stub_response(
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "MITM stub response builder has no headers"))?;
     for (name, value) in stub_response.headers {
         headers.insert(name, value);
-    }
-    if let Some(trace) = trace {
-        apply_headers(headers, &trace.response_headers);
     }
     headers.remove(TRANSFER_ENCODING);
     headers.insert(
@@ -228,10 +231,19 @@ fn build_mitm_stub_response(
     };
     let body =
         CounterBody::new(full_body(payload), METRICS.proxy_traffic.clone(), LabelImpl::new(access_label)).boxed();
-    let response = builder
+    let mut response = builder
         .body(body)
         .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
-    record_response_head(&manager, record_id.as_deref(), &response, None);
+    if let Some(trace) = trace {
+        apply_headers(response.headers_mut(), &trace.response_headers);
+    }
+    let edits = trace
+        .map(|trace| trace.response_body_edits.as_slice())
+        .unwrap_or_default();
+    let (response, note) = super::response_edit::rewrite_response(response, &[], edits, head)
+        .await
+        .map_err(|error| record_mitm_error(&manager, record_id.as_deref(), error))?;
+    record_response_head(&manager, record_id.as_deref(), &response, note);
     Ok(map_boxed_mitm_response_body(response, manager, record_id))
 }
 
@@ -243,6 +255,7 @@ async fn forward_to_dynamic_mitm_stub(
     request_authority: String, manager: Arc<MitmManager>, record_id: Option<String>,
     client_upgrade: Option<hyper::upgrade::OnUpgrade>, ipv6_first: Option<bool>, trace: Option<&StubTrace>,
 ) -> Result<Response<BoxBody<Bytes, io::Error>>, io::Error> {
+    let head = req.method() == http::Method::HEAD;
     let original = mitm_original_origin(&request_authority)
         .map_err(|error| record_mitm_error(&manager, record_id.as_deref(), error))?;
     let BuiltUpstreamRequest {
@@ -258,6 +271,7 @@ async fn forward_to_dynamic_mitm_stub(
                 .get(trace.preapplied_request_headers..)
                 .unwrap_or_default(),
         );
+        super::response_edit::prepare_request(&mut req, &trace.response_body_edits);
         if let Some(id) = record_id.as_deref() {
             manager.record_stub(id, trace, req.headers());
         }
@@ -295,6 +309,16 @@ async fn forward_to_dynamic_mitm_stub(
             return Err(record_mitm_error(&manager, record_id.as_deref(), error));
         }
     };
+    if client_upgrade.is_none() {
+        return finish_response(
+            response.map(|body| body.map_err(io::Error::other).boxed()),
+            manager,
+            record_id,
+            trace,
+            head,
+        )
+        .await;
+    }
     if let Some(trace) = trace {
         apply_headers(response.headers_mut(), &trace.response_headers);
     }
@@ -312,6 +336,21 @@ async fn forward_to_dynamic_mitm_stub(
     }
 
     Ok(map_mitm_response_body(response, manager, record_id))
+}
+
+async fn finish_response(
+    response: Response<BoxBody<Bytes, io::Error>>, manager: Arc<MitmManager>, record_id: Option<String>,
+    trace: Option<&StubTrace>, head: bool,
+) -> io::Result<Response<BoxBody<Bytes, io::Error>>> {
+    let edits = trace
+        .map(|trace| trace.response_body_edits.as_slice())
+        .unwrap_or_default();
+    let header_edits = trace.map(|trace| trace.response_headers.as_slice()).unwrap_or_default();
+    let (response, note) = super::response_edit::rewrite_response(response, header_edits, edits, head)
+        .await
+        .map_err(|error| record_mitm_error(&manager, record_id.as_deref(), error))?;
+    record_response_head(&manager, record_id.as_deref(), &response, note);
+    Ok(map_boxed_mitm_response_body(response, manager, record_id))
 }
 
 fn record_mitm_error(manager: &MitmManager, record_id: Option<&str>, error: io::Error) -> io::Error {

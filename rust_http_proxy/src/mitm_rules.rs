@@ -1,4 +1,4 @@
-//! Persisted UI rules supplement the immutable file rules. Header rules accumulate in order; only one response source is selected.
+//! Persisted UI rules supplement the immutable file rules. Header/body edits accumulate in order; only one response source is selected.
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use hyper::body::Bytes;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,32 @@ pub struct HeaderEdit {
 
 const fn default_true() -> bool {
     true
+}
+
+/// Literal UTF-8 edits, applied in rule/operation order. Insertions retain the matched anchor.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BodyEdit {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub op: BodyOperation,
+    #[serde(default)]
+    pub find: String,
+    #[serde(default)]
+    pub value: String,
+    /// Replace/insert at every occurrence instead of just the first.
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyOperation {
+    Replace,
+    InsertBefore,
+    InsertAfter,
+    Prepend,
+    Append,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -134,6 +160,8 @@ pub struct UiStubRule {
     pub request_headers: Vec<HeaderEdit>,
     #[serde(default)]
     pub response_headers: Vec<HeaderEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_body_edits: Vec<BodyEdit>,
 }
 
 impl UiStubRule {
@@ -176,6 +204,23 @@ impl UiStubRule {
         if self.body.len() > 1024 * 1024 {
             return Err("Body 不能超过 1 MiB".to_owned());
         }
+        if self.response_body_edits.len() > 100
+            || self
+                .response_body_edits
+                .iter()
+                .map(|edit| edit.find.len() + edit.value.len())
+                .sum::<usize>()
+                > 1024 * 1024
+        {
+            return Err("正文修改最多 100 个操作，查找与内容合计不能超过 1 MiB".to_owned());
+        }
+        for edit in &self.response_body_edits {
+            if matches!(edit.op, BodyOperation::Replace | BodyOperation::InsertBefore | BodyOperation::InsertAfter)
+                && edit.find.is_empty()
+            {
+                return Err("正文替换或插入的查找文本不能为空".to_owned());
+            }
+        }
         if self.request_headers.len() + self.response_headers.len() > 100 {
             return Err("每条规则最多 100 个 Header 操作".to_owned());
         }
@@ -209,8 +254,11 @@ impl UiStubRule {
                 self.status = None;
             }
             RuleMode::Headers | RuleMode::ModHeader => {
-                if self.request_headers.is_empty() && self.response_headers.is_empty() {
-                    return Err("转发原始服务时请至少添加一个 Header 修改，否则规则没有效果".to_owned());
+                if self.request_headers.is_empty()
+                    && self.response_headers.is_empty()
+                    && self.response_body_edits.is_empty()
+                {
+                    return Err("转发原始服务时请至少添加一个 Header 或正文修改，否则规则没有效果".to_owned());
                 }
                 self.body.clear();
                 self.status = None;
@@ -281,6 +329,12 @@ impl UiStubRule {
                     .cloned()
                     .collect(),
                 upstream: self.upstream.clone(),
+                response_body_edits: self
+                    .response_body_edits
+                    .iter()
+                    .filter(|edit| edit.enabled)
+                    .cloned()
+                    .collect(),
                 preapplied_request_headers: 0,
             },
         }
@@ -296,6 +350,8 @@ pub struct StubTrace {
     pub rule_ids: Vec<String>,
     pub request_headers: Vec<HeaderEdit>,
     pub response_headers: Vec<HeaderEdit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_body_edits: Vec<BodyEdit>,
     pub upstream: Option<String>,
     /// Leading `request_headers` that the action already applied itself (file upstream headers).
     #[serde(skip)]
@@ -313,7 +369,7 @@ pub(crate) struct MatchedStub {
 pub(crate) enum Verdict {
     /// Applied and decided the response (static response or alternate upstream).
     Response,
-    /// Applied its header edits only.
+    /// Applied Header/body edits without choosing a response source (legacy wire name).
     Headers,
     /// Matched, but an earlier rule already decided the response, so the whole rule was skipped.
     Shadowed,
@@ -322,7 +378,7 @@ pub(crate) enum Verdict {
 }
 
 /// Runs the rule chain: the file match (if any) comes first, then enabled UI rules in list order.
-/// Header edits of every applied rule accumulate; only the first response/upstream action wins and any
+/// Header/body edits of every applied rule accumulate; only the first response/upstream action wins and any
 /// later matching response/upstream rule is skipped entirely. `observe` receives the matched flag and,
 /// for shadowed rules, the id of the rule that decided the response.
 pub(crate) fn resolve_stubs(
@@ -377,6 +433,7 @@ pub(crate) fn resolve_stubs(
         current.trace.rule_ids.extend(next.trace.rule_ids);
         current.trace.request_headers.extend(next.trace.request_headers);
         current.trace.response_headers.extend(next.trace.response_headers);
+        current.trace.response_body_edits.extend(next.trace.response_body_edits);
     }
     result
 }
@@ -429,6 +486,44 @@ impl StubProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn body_edits_validate_accumulate_and_survive_restart() -> Result<(), crate::DynError> {
+        use crate::mitm_manager::MitmManager;
+        let dir = crate::e2e_test_support::unique_temp_dir("body_edits")?;
+        let db = dir.join("rules.sqlite3");
+        let manager = MitmManager::open(db.clone(), true, &[], false, 100, 1024)?;
+        let rule: UiStubRule = serde_json::from_value(serde_json::json!({
+            "mode":"headers", "enabled":true, "authority":"example.com:443", "path":"/",
+            "response_body_edits":[{"op":"insert_after","find":"<head>","value":"script"}]
+        }))?;
+        let saved = manager.save_stub(None, rule.clone())?;
+        let mut invalid = rule.clone();
+        invalid.response_body_edits[0].find.clear();
+        assert!(invalid.validate().is_err());
+        invalid = rule.clone();
+        invalid.response_body_edits[0].value = "x".repeat(1024 * 1024);
+        assert!(invalid.validate().is_err());
+        invalid = rule.clone();
+        invalid.response_body_edits = vec![rule.response_body_edits[0].clone(); 101];
+        assert!(invalid.validate().is_err());
+        let second = manager.save_stub(None, serde_json::from_value(serde_json::json!({
+            "mode":"headers", "enabled":true, "match_type":"regex", "url_pattern":"example",
+            "response_body_edits":[{"op":"append","value":"tail"},{"enabled":false,"op":"prepend","value":"disabled"}]
+        }))?)?;
+        manager.reorder_stubs(vec![second.id.clone(), saved.id.clone()])?;
+        drop(manager);
+        let reopened = MitmManager::open(db, true, &[], false, 100, 1024)?;
+        let matched = reopened
+            .find_stub(None, "example.com:443", "/", "https://example.com/")
+            .ok_or("missing rule")?;
+        assert!(matched.action.is_none());
+        assert_eq!(matched.trace.response_body_edits.len(), 2);
+        assert_eq!(matched.trace.response_body_edits[0].value, "tail");
+        assert_eq!(matched.trace.response_body_edits[1].find, "<head>");
+        assert_eq!(reopened.list_stubs()["ui"][1]["response_body_edits"][0]["value"], "script");
+        Ok(())
+    }
 
     #[test]
     fn header_operations_preserve_append_and_replace_semantics() -> Result<(), crate::DynError> {

@@ -18,6 +18,85 @@ const STUB_SNI: &str = "localhost";
 const STUB_AUTHORITY: &str = "virtual.stub.test";
 
 #[tokio::test]
+async fn body_edit_api_rewrites_original_and_alternate_upstreams_over_h1_and_h2() -> Result<(), DynError> {
+    use crate::e2e_test_support::{start_fixed_response_server, start_tls_fixed_response_server};
+    const RESPONSE: &[u8] = b"HTTP/1.1 201 Created\r\nContent-Type: text/html\r\nContent-Length: 20\r\nSet-Cookie: sid=test; Secure\r\nETag: original\r\nConnection: close\r\n\r\n<head></head>content";
+    for (alternate, h2) in [(false, false), (false, true), (true, false), (true, true)] {
+        let upstream = if alternate {
+            start_fixed_response_server(RESPONSE).await?
+        } else {
+            start_tls_fixed_response_server(RESPONSE).await?
+        };
+        let temp_dir = unique_temp_dir("body_edit_api_e2e")?;
+        let ca = write_test_ca(&temp_dir)?;
+        let proxy = start_proxy(vec![
+            "--mitm-users".into(),
+            "admin:test".into(),
+            "--mitm-domain-suffix".into(),
+            "localhost".into(),
+            "--mitm-ca-cert".into(),
+            ca.cert_path.to_string_lossy().into_owned(),
+            "--mitm-ca-key".into(),
+            ca.key_path.to_string_lossy().into_owned(),
+        ])
+        .await?;
+        let port = upstream.addr.port();
+        let rule = serde_json::json!({
+            "mode":if alternate { "upstream" } else { "headers" }, "enabled":true,
+            "authority":format!("localhost:{port}"),"path":"/page",
+            "upstream":if alternate { Some(format!("http://127.0.0.1:{port}")) } else { None },
+            "response_body_edits":[{"op":"insert_after","find":"<head>","value":"<script>patch()</script>"}],
+            "response_headers":[{"op":"set","name":"x-edited","value":"yes"}]
+        })
+        .to_string();
+        let mut management = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port)).await?;
+        management.write_all(format!("POST /mitm/api/stubs HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic YWRtaW46dGVzdA==\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rule}", rule.len()).as_bytes()).await?;
+        let mut saved = String::new();
+        management.read_to_string(&mut saved).await?;
+        assert!(saved.starts_with("HTTP/1.1 200"), "{saved}");
+        assert!(saved.contains("response_body_edits"));
+        let expected = b"<head><script>patch()</script></head>content";
+        if h2 {
+            let tls = connect_to_mitm_target_h2(proxy.port, port, ca.cert_der.clone()).await?;
+            let (mut sender, conn) = http2::Builder::new(TokioExecutor::new())
+                .handshake(TokioIo::new(tls))
+                .await?;
+            let connection = tokio::spawn(conn);
+            let response = sender
+                .send_request(
+                    Request::builder()
+                        .uri(format!("https://localhost:{port}/page?q=1"))
+                        .body(Empty::<Bytes>::new())?,
+                )
+                .await?;
+            assert_eq!(response.status(), 201);
+            assert_eq!(response.headers()["set-cookie"], "sid=test; Secure");
+            assert_eq!(response.headers()["x-edited"], "yes");
+            assert!(!response.headers().contains_key("etag"));
+            assert_eq!(response.into_body().collect().await?.to_bytes(), expected.as_slice());
+            drop(sender);
+            connection.abort();
+        } else {
+            let mut tls = connect_to_mitm_target(proxy.port, port, ca.cert_der.clone()).await?;
+            tls.write_all(
+                format!("GET /page?q=1 HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .await?;
+            let head = read_http_head(&mut tls).await?;
+            assert!(head.starts_with("HTTP/1.1 201"), "{head}");
+            assert!(head.to_ascii_lowercase().contains("set-cookie: sid=test; secure"));
+            assert!(head.to_ascii_lowercase().contains("cache-control: no-store"));
+            assert!(!head.to_ascii_lowercase().contains("\r\netag:"));
+            assert_eq!(read_exact_bytes(&mut tls, expected.len()).await?, expected);
+        }
+        proxy.shutdown().await?;
+        upstream.task.await??;
+        std::fs::remove_dir_all(temp_dir)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn detailed_dynamic_mitm_stub_uses_https_h2_connect_target_sni_and_authority() -> Result<(), DynError> {
     let upstream = start_tls_h2_routing_server(STUB_SNI, STUB_AUTHORITY).await?;
     let temp_dir = unique_temp_dir("rust_http_proxy_dynamic_mitm_stub_h2_e2e")?;
@@ -397,7 +476,8 @@ async fn ui_stub_api_applies_headers_body_and_captures_historical_source() -> Re
         serde_json::from_str(saved.split("\r\n\r\n").nth(1).ok_or("missing saved rule")?)?;
     let header_rule = serde_json::json!({
         "mode":"mod_header", "enabled":true, "url_pattern":"^https://localhost/ui",
-        "response_headers":[{"op":"set","name":"x-chain","value":"applied"}]
+        "response_headers":[{"op":"set","name":"x-chain","value":"applied"}],
+        "response_body_edits":[{"op":"append","value":"!"}]
     })
     .to_string();
     let mut management = tokio::net::TcpStream::connect(("127.0.0.1", proxy.port)).await?;
@@ -421,8 +501,8 @@ async fn ui_stub_api_applies_headers_body_and_captures_historical_source() -> Re
         assert!(head.starts_with("HTTP/1.1 202"), "{head}");
         assert_eq!(head.to_ascii_lowercase().matches("\r\nx-response:").count(), 2, "{head}");
         if method == "GET" {
-            let actual = read_exact_bytes(&mut tls, "直接填写 body".len()).await?;
-            assert_eq!(actual, "直接填写 body".as_bytes());
+            let actual = read_exact_bytes(&mut tls, "直接填写 body!".len()).await?;
+            assert_eq!(actual, "直接填写 body!".as_bytes());
         } else {
             let mut actual = Vec::new();
             timeout_step("HEAD ends without payload", tls.read_to_end(&mut actual)).await?;
@@ -466,7 +546,9 @@ async fn ui_stub_api_applies_headers_body_and_captures_historical_source() -> Re
                 let (_, body) = response.split_once("\r\n\r\n").ok_or("missing body")?;
                 let detail: serde_json::Value = serde_json::from_str(body)?;
                 assert_eq!(detail["stub"]["source"], "ui");
-                assert_eq!(detail["response_body"], "直接填写 body");
+                assert_eq!(detail["response_body"], "直接填写 body!");
+                assert_eq!(detail["response_body_note"], "response body rewritten");
+                assert_eq!(detail["stub"]["response_body_edits"][0]["op"], "append");
                 let headers = detail["request_headers"].as_array().ok_or("missing headers")?;
                 assert!(headers.iter().any(|h| h[0] == "x-request" && h[1] == "replaced"));
                 assert!(!headers.iter().any(|h| h[0] == "x-remove"));

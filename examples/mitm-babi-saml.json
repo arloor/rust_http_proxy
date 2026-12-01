@@ -1,0 +1,18 @@
+{
+  "id": "",
+  "note": "BABI 火山 SAML 表单改为同页提交",
+  "enabled": true,
+  "mode": "headers",
+  "match_type": "exact",
+  "authority": "babi.bytedance.net:443",
+  "path": "/finance/basic/volcManage/",
+  "response_body_edits": [
+    {
+      "enabled": true,
+      "op": "insert_after",
+      "find": "<head>",
+      "value": "<script>(() => {\n  const proto = HTMLFormElement.prototype;\n  const key = Symbol.for('mitm.volcengine.saml.self');\n  if (proto[key]) return;\n  Object.defineProperty(proto, key, { value: true });\n  const submit = proto.submit;\n  proto.submit = function () {\n    const url = new URL(this.action, document.baseURI);\n    if (this.method.toLowerCase() === 'post' &&\n        url.origin === 'https://signin.volcengine.com' &&\n        url.pathname === '/saml/sso') {\n      this.target = '_self';\n    }\n    return Reflect.apply(submit, this, arguments);\n  };\n})();</script>",
+      "all": false
+    }
+  ]
+}

@@ -11,7 +11,9 @@ pub use crate::mitm_manager::{
     ManagerError, MitmEvent, MitmSettings, MitmSettingsPatch, MitmTarget, RecentProxyRequest, RecordDetail, RecordPage,
     RecordQuery, RecordSummary, TlsErrorGroup, UrlHostGroup, UrlPathGroup,
 };
-pub use crate::mitm_rules::{HeaderEdit, HeaderOperation, MatchType, RuleMode, StubTrace, UiStubRule};
+pub use crate::mitm_rules::{
+    BodyEdit, BodyOperation, HeaderEdit, HeaderOperation, MatchType, RuleMode, StubTrace, UiStubRule,
+};
 
 #[derive(Clone)]
 pub struct EmbeddedMitmHandle {

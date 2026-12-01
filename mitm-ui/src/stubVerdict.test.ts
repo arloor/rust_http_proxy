@@ -20,7 +20,7 @@ describe('stub verdicts', () => {
 
   it('summarizes the final response source', () => {
     expect(summarizeMatch(result(null, []), labelOf)).toBe('没有生效的规则，请求原样发往原始服务')
-    expect(summarizeMatch(result(null, [{ id: 'a', verdict: 'headers', matched: true, by: null }]), labelOf)).toBe('响应来自原始服务，1 条规则修改 Header')
+    expect(summarizeMatch(result(null, [{ id: 'a', verdict: 'headers', matched: true, by: null }]), labelOf)).toBe('响应来自原始服务，1 条规则修改 Header / 正文')
     expect(summarizeMatch(result('file:x.com:443:0', []), labelOf)).toBe('响应由「配置文件规则」决定')
   })
 })

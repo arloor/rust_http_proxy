@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react'
-import { api, fullUrl, type FileStubRule, type HeaderEdit, type RecordDetail, type StubMatchResult, type StubMatchType, type StubMode, type StubRule, type StubRules } from './api'
+import { api, fullUrl, type BodyEdit, type FileStubRule, type HeaderEdit, type RecordDetail, type StubMatchResult, type StubMatchType, type StubMode, type StubRule, type StubRules } from './api'
 import { ConfirmDialog } from './ConfirmDialog'
 import { formatBytes } from './format'
 import { exactRuleUrl, parseExactUrl, regexFromExactUrl } from './stubUrl'
@@ -10,7 +10,7 @@ export const headerOpLabel = { add: '增加', set: '覆盖', remove: '删除' }
 const modes: { value: StubMode; label: string; hint: string }[] = [
   { value: 'response', label: '静态响应', hint: '不访问上游，直接返回下方的状态码和 Body。' },
   { value: 'upstream', label: '替代上游', hint: '转发到指定地址，原路径和 query 追加在其后，保留原 Host。' },
-  { value: 'headers', label: '原始服务', hint: '照常请求原服务，只应用下方的 Header 修改。' },
+  { value: 'headers', label: '原始服务', hint: '照常请求原服务，按顺序应用 Header 和响应正文修改。' },
 ]
 const modeLabel: Record<StubMode, string> = { response: '静态响应', upstream: '替代上游', headers: '原始服务' }
 const matchTypes: { value: StubMatchType; label: string }[] = [{ value: 'exact', label: 'URL' }, { value: 'regex', label: '正则' }]
@@ -328,6 +328,7 @@ export function StubRulesDialog({ onClose, record, standalone = false }: { onClo
                 if (hidden(rule.id)) return null
                 const requestCount = rule.request_headers.filter((edit) => edit.enabled).length
                 const responseCount = rule.response_headers.filter((edit) => edit.enabled).length
+                const bodyCount = rule.response_body_edits?.filter((edit) => edit.enabled).length ?? 0
                 return <li key={rule.id}
                   className={`stub-row ${draft?.id === rule.id ? 'selected' : ''} ${rule.enabled ? '' : 'off'} ${dimmed(rule.id)} ${dropId === rule.id && dragId !== rule.id ? 'drop-target' : ''} ${dragId === rule.id ? 'dragging' : ''}`}
                   draggable={reorderable}
@@ -346,6 +347,7 @@ export function StubRulesDialog({ onClose, record, standalone = false }: { onClo
                       {rule.match_type === 'regex' && <span className="stub-tag">正则</span>}
                       {requestCount > 0 && <span>请求头 {requestCount}</span>}
                       {responseCount > 0 && <span>响应头 {responseCount}</span>}
+                      {bodyCount > 0 && <span>正文 {bodyCount}</span>}
                       {!probe && shadowedByFile(rule) && <span className="stub-row-warn">被配置文件屏蔽</span>}
                       {rule.note && <span className="stub-row-note" title={rule.note}>{rule.note}</span>}
                     </span>
@@ -390,7 +392,7 @@ export function StubRulesDialog({ onClose, record, standalone = false }: { onClo
               </span>
             </div>
             <div className="stub-form-body"><fieldset disabled={busy}>
-              {shadowedByFile(toPayload(draft)) && <div className="stub-warning">配置文件中有相同地址的规则，它总是先决定响应，此规则（含 Header 修改）会被整条跳过。如只需修改 Header，请把响应来源改为「原始服务」。</div>}
+              {shadowedByFile(toPayload(draft)) && <div className="stub-warning">配置文件中有相同地址的规则，它总是先决定响应，此规则（含 Header / 正文修改）会被整条跳过。如只需修改 Header / 正文，请把响应来源改为「原始服务」。</div>}
               <Field title="匹配请求" aside={<Segmented label="匹配方式" value={draft.match_type} options={matchTypes} onChange={setMatchType} />}>
                 {draft.match_type === 'exact'
                   ? <>
@@ -427,6 +429,10 @@ export function StubRulesDialog({ onClose, record, standalone = false }: { onClo
                   <small>按原文返回，最大 1 MiB，Content-Length 自动计算；需要时在下方响应头设置 Content-Type。</small>
                 </div>}
                 {draft.mode === 'upstream' && <input type="url" required aria-label="替代上游 URL" spellCheck={false} className="mono" placeholder="http://127.0.0.1:9010" value={draft.upstream ?? ''} onChange={(e) => patch({ upstream: e.target.value })} />}
+              </Field>
+              <Field title="响应正文修改" aside={<small>按顺序执行 · 字面文本匹配</small>}>
+                <BodyEditor edits={draft.response_body_edits ?? []} onChange={(response_body_edits) => patch({ response_body_edits })} />
+                <small>仅处理 UTF-8 文本，支持 gzip / deflate / br / zstd。最多缓冲 4 MiB、10 秒；SSE、分段、非文本或超限时保留原文。脚本需符合页面 CSP；保存后请完整刷新页面。</small>
               </Field>
               <Field title="Header 修改" aside={<small>按行顺序执行</small>}>
                 <HeaderEditor key={`req-${draft.id}`} title="请求头" edits={draft.request_headers} onChange={(request_headers) => patch({ request_headers })}
@@ -477,8 +483,8 @@ function OrderHelp() {
     <ol>
       <li><b>顺序</b>：先配置文件规则，再按列表自上而下执行 UI 规则；配置文件规则命中后，UI 规则仍会继续执行。</li>
       <li><b>响应来源</b>：第一条命中的「静态响应 / 替代上游」规则决定响应，配置文件规则总是最先；都未命中则请求原始服务。</li>
-      <li><b>短路</b>：响应确定后，后面再命中的「静态响应 / 替代上游」规则整条跳过（包括它的 Header 修改），标记为被屏蔽。</li>
-      <li><b>叠加</b>：「原始服务」规则从不短路，命中即按列表顺序叠加 Header 修改，后执行的修改作用在前面的结果之上。</li>
+      <li><b>短路</b>：响应确定后，后面再命中的「静态响应 / 替代上游」规则整条跳过（包括它的 Header / 正文修改），标记为被屏蔽。</li>
+      <li><b>叠加</b>：「原始服务」规则从不短路，命中即按列表顺序叠加 Header / 正文修改，后执行的修改作用在前面的结果之上。</li>
       <li><b>停用</b>：停用的规则或 Header 行直接跳过，不影响其他规则。</li>
     </ol>
     <small>静态响应不访问上游，请求头修改只体现在抓取记录中。左上角输入 URL 可查看每条规则对它是否生效。</small>
@@ -543,5 +549,29 @@ function HeaderEditor({ title, edits, onChange, note }: { title: string; edits: 
       <button type="button" className="stub-icon-btn stub-header-remove" aria-label={`移除${title} ${index + 1}`} onClick={() => onChange(edits.filter((_, i) => i !== index))}>×</button>
     </div>)}
     {note && <small className="stub-headers-note">{note}</small>}
+  </div>
+}
+
+function BodyEditor({ edits, onChange }: { edits: BodyEdit[]; onChange: (edits: BodyEdit[]) => void }) {
+  const update = (index: number, patch: Partial<BodyEdit>) => onChange(edits.map((edit, i) => i === index ? { ...edit, ...patch } : edit))
+  const move = (index: number, offset: number) => { const next = [...edits]; [next[index], next[index + offset]] = [next[index + offset], next[index]]; onChange(next) }
+  return <div className="stub-body-edits">
+    {edits.map((edit, i) => <div className="stub-body-edit" key={i}>
+      <div className="stub-body-edit-actions">
+        <label><input type="checkbox" checked={edit.enabled} onChange={(e) => update(i, { enabled: e.target.checked })} />启用</label>
+        <select aria-label={`正文操作 ${i + 1}`} value={edit.op} onChange={(e) => update(i, { op: e.target.value as BodyEdit['op'] })}>
+          <option value="replace">替换</option><option value="insert_before">之前插入</option><option value="insert_after">之后插入</option><option value="prepend">首部追加</option><option value="append">尾部追加</option>
+        </select>
+        <button type="button" disabled={i === 0} onClick={() => move(i, -1)} aria-label="上移正文操作">↑</button>
+        <button type="button" disabled={i === edits.length - 1} onClick={() => move(i, 1)} aria-label="下移正文操作">↓</button>
+        <button type="button" onClick={() => onChange(edits.filter((_, index) => index !== i))}>删除</button>
+      </div>
+      {!['prepend', 'append'].includes(edit.op) && <>
+        <textarea aria-label={`查找文本 ${i + 1}`} rows={2} placeholder="查找文本 / 锚点（区分大小写，插入保留锚点）" value={edit.find} onChange={(e) => update(i, { find: e.target.value })} />
+        <label><input type="checkbox" checked={edit.all} onChange={(e) => update(i, { all: e.target.checked })} />所有匹配（默认仅第一处）</label>
+      </>}
+      <textarea aria-label={`修改内容 ${i + 1}`} rows={5} placeholder={edit.op === 'replace' ? '替换内容（留空即删除）' : '插入内容'} value={edit.value} onChange={(e) => update(i, { value: e.target.value })} />
+    </div>)}
+    <button type="button" onClick={() => onChange([...edits, { enabled: true, op: 'insert_after', find: '<head>', value: '', all: false }])}>+ 添加正文操作</button>
   </div>
 }

@@ -85,6 +85,7 @@ export function fullUrl(record: Pick<RecordSummary, 'authority' | 'path' | 'quer
 }
 
 export type HeaderEdit = { enabled: boolean; op: 'add' | 'set' | 'remove'; note: string; name: string; value: string }
+export type BodyEdit = { enabled: boolean; op: 'replace' | 'insert_before' | 'insert_after' | 'prepend' | 'append'; find: string; value: string; all: boolean }
 export type StubMode = 'response' | 'upstream' | 'headers'
 export type StubMatchType = 'exact' | 'regex'
 export type StubRule = {
@@ -92,6 +93,7 @@ export type StubRule = {
   match_type: StubMatchType; authority: string; path: string; url_pattern: string
   body: string; status: number | null; upstream: string | null
   request_headers: HeaderEdit[]; response_headers: HeaderEdit[]
+  response_body_edits?: BodyEdit[]
 }
 export type FileStubRule = {
   id: string; authority: string; path: string; mode: Exclude<StubMode, 'headers'>
@@ -106,4 +108,5 @@ export type StubTrace = {
   // Records captured before match_type existed may still carry the legacy 'mod_header' mode.
   source: 'file' | 'ui'; mode: StubMode | 'mod_header'; rule_id: string; rule_ids?: string[]; upstream: string | null
   request_headers: HeaderEdit[]; response_headers: HeaderEdit[]
+  response_body_edits?: BodyEdit[]
 }
